@@ -3591,29 +3591,37 @@ def _aten_embedding_bag_1d_padding_idx_onnx(
     while cond_1:
         start_pos = op.Gather(offsets, i)
         end_pos = op.Gather(offsets, i + 1)
-        # Positions of this bag's entries that are not the padding index, computed
-        # with a mask instead of a per-index loop.
-        bag_positions = op.Range(start_pos, end_pos, 1)
-        bag_indices = op.Gather(indices, bag_positions)
-        normalized_indices = op.Where(
-            bag_indices < 0, bag_indices + num_embeddings_scalar, bag_indices
-        )
-        keep = op.Not(op.Equal(normalized_indices, padding_idx))
-        curr_offsets = op.Compress(bag_positions, keep, axis=0)
-
         # Empty input get zero value output, not empty output
-        if op.Size(curr_offsets) == 0:
+        if end_pos == start_pos:
+            # A bag without slots is handled here, before Compress: the ONNX Runtime CUDA
+            # provider crashes (segfault) when Compress gets an empty input.
             dim_1 = op.Shape(weight, start=1, end=2)
             expand_shape = op.Concat([1], dim_1, axis=0)
             row_result = op.Expand([0.0], expand_shape)
         else:
-            row_weight = op.Gather(indices_weight, curr_offsets)
-            if mode == 0:  # sum
-                row_result = op.ReduceSum(row_weight, axes=[0])
-            elif mode == 1:  # mean
-                row_result = op.ReduceMean(row_weight, axes=[0])
+            # Positions of this bag's entries that are not the padding index, computed
+            # with a mask instead of a per-index loop.
+            bag_positions = op.Range(start_pos, end_pos, 1)
+            bag_indices = op.Gather(indices, bag_positions)
+            normalized_indices = op.Where(
+                bag_indices < 0, bag_indices + num_embeddings_scalar, bag_indices
+            )
+            keep = op.Not(op.Equal(normalized_indices, padding_idx))
+            curr_offsets = op.Compress(bag_positions, keep, axis=0)
+
+            # A bag of only padding also gets a zero value output
+            if op.Size(curr_offsets) == 0:
+                dim_1 = op.Shape(weight, start=1, end=2)
+                expand_shape = op.Concat([1], dim_1, axis=0)
+                row_result = op.Expand([0.0], expand_shape)
             else:
-                row_result = op.ReduceMax(row_weight, axes=[0])
+                row_weight = op.Gather(indices_weight, curr_offsets)
+                if mode == 0:  # sum
+                    row_result = op.ReduceSum(row_weight, axes=[0])
+                elif mode == 1:  # mean
+                    row_result = op.ReduceMean(row_weight, axes=[0])
+                else:
+                    row_result = op.ReduceMax(row_weight, axes=[0])
 
         result = op.SequenceInsert(result, row_result)
 

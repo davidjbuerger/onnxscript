@@ -50,12 +50,16 @@ class _WeightedBag(torch.nn.Module):
         return self.bag(indices, offsets, per_sample_weights=per_sample_weights)
 
 
-def _export_and_run(module: torch.nn.Module, args: tuple[torch.Tensor, ...]):
+def _export_and_run(
+    module: torch.nn.Module,
+    args: tuple[torch.Tensor, ...],
+    providers: tuple[str, ...] = ("CPUExecutionProvider",),
+):
     program = torch.onnx.export(module, args, dynamo=True, report=False)
     assert program is not None
     model = program.model_proto
     session = ort.InferenceSession(
-        model.SerializeToString(), providers=["CPUExecutionProvider"]
+        model.SerializeToString(), providers=list(providers)
     )
     feeds = {i.name: a.numpy() for i, a in zip(session.get_inputs(), args)}
     return model, session.run(None, feeds)[0]
@@ -108,6 +112,36 @@ class EmbeddingBagPaddingIdxTest(unittest.TestCase):
         module = _Bag(mode=mode, padding_idx=7).eval()
         model, _ = _export_and_run(module, _ragged_inputs(7))
         self.assertLessEqual(_max_loop_depth(model.graph), 1)
+
+
+@unittest.skipUnless(
+    "CUDAExecutionProvider" in ort.get_available_providers(),
+    "requires the ONNX Runtime CUDA execution provider",
+)
+class EmbeddingBagEmptyBagCudaTest(unittest.TestCase):
+    """An empty bag must not reach ``Compress``: it segfaults the CUDA provider."""
+
+    @parameterized.parameterized.expand(
+        [
+            (f"{mode}_{name}", mode, offsets)
+            for mode in ("sum", "mean", "max")
+            for name, offsets in (
+                ("first", [0, 0, 3, 6]),
+                ("middle", [0, 3, 3, 6]),
+                ("last", [0, 3, 6, 9]),
+            )
+        ]
+    )
+    def test_empty_bag_matches_torch(self, _, mode: str, offsets: list[int]):
+        torch.manual_seed(0)
+        module = _Bag(mode=mode, padding_idx=7).eval()
+        indices = torch.tensor([1, 7, 2, 3, 7, 7, 4, 5, 6], dtype=torch.int64)
+        args = (indices, torch.tensor(offsets, dtype=torch.int64))
+        _, result = _export_and_run(
+            module, args, providers=("CUDAExecutionProvider", "CPUExecutionProvider")
+        )
+        expected = module(*args).detach().numpy()
+        np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-5)
 
 
 class _Bag2D(torch.nn.Module):
